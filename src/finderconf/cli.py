@@ -5,6 +5,42 @@ from __future__ import annotations
 import typer
 
 from finderconf import __version__
+from finderconf.commands import (
+    apply as _apply_mod,
+)
+from finderconf.commands import (
+    delete as _delete_mod,
+)
+from finderconf.commands import (
+    diff as _diff_mod,
+)
+from finderconf.commands import (
+    doctor as _doctor_mod,
+)
+from finderconf.commands import (
+    edit as _edit_mod,
+)
+from finderconf.commands import (
+    export as _export_mod,
+)
+from finderconf.commands import (
+    global_ as _global_mod,
+)
+from finderconf.commands import (
+    init as _init_mod,
+)
+from finderconf.commands import (
+    list_ as _list_mod,
+)
+from finderconf.commands import (
+    restore as _restore_mod,
+)
+from finderconf.commands import (
+    set_ as _set_mod,
+)
+from finderconf.commands import (
+    show as _show_mod,
+)
 
 app = typer.Typer(
     name="finderconf",
@@ -31,3 +67,20 @@ def main(
     ),
 ) -> None:
     """finderconf — macOS Finder view profile manager."""
+
+
+for _m in (
+    _export_mod,
+    _apply_mod,
+    _list_mod,
+    _show_mod,
+    _edit_mod,
+    _set_mod,
+    _diff_mod,
+    _delete_mod,
+    _init_mod,
+    _restore_mod,
+    _doctor_mod,
+    _global_mod,
+):
+    _m.register(app)

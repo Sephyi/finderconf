@@ -34,7 +34,7 @@ Homepage = "https://github.com/Sephyi/finderconf"
 Issues   = "https://github.com/Sephyi/finderconf/issues"
 
 [dependency-groups]
-dev  = ["ruff>=0.8", "pyright>=1.1", "pre-commit>=3.7"]
+dev = ["ruff>=0.8", "pyright>=1.1", "pre-commit>=3.7"]
 test = ["pytest>=8", "pytest-cov>=5", "syrupy>=4"]
 
 [tool.ruff]
@@ -44,6 +44,11 @@ target-version = "py314"
 [tool.ruff.lint]
 extend-select = ["E", "F", "W", "I", "UP", "B", "A", "SIM", "RUF"]
 
+[tool.ruff.lint.per-file-ignores]
+# Typer command callbacks use typer.Argument/Option as default values by design.
+"src/finderconf/commands/*.py" = ["B008"]
+"src/finderconf/cli.py" = ["B008"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts  = "--strict-markers -ra --cov=finderconf --cov-report=term-missing"
+addopts = "--strict-markers -ra --cov=finderconf --cov-report=term-missing"
