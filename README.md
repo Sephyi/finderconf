@@ -21,35 +21,23 @@ uv tool install finderconf
 uvx finderconf
 ```
 
-## Quickstart
+## Your first five minutes
 
-```bash
-# Capture the current Finder view for a folder
-finderconf export ~/dev/my-repo project-root
+1. **Set up a reference folder.** Open any folder in Finder and adjust the view exactly how you want your future folders to look: list/icon/column/gallery, column widths, sort order, arrange-by, icon size.
+2. **Capture it as a profile.** `.DS_Store` has to exist first (Finder writes it the moment you change a view setting), then:
+   ```bash
+   finderconf export ~/dev/my-repo project-root
+   ```
+   The profile lands in `~/.config/finderconf/profiles/project-root.toml` — open it, read it, tweak it.
+3. **Preview where you'll apply it.** Always dry-run before a recursive apply:
+   ```bash
+   finderconf apply project-root ~/dev --depth 1 --dry-run
+   ```
+   The table shows every directory that would receive the profile and whether each would write, skip (filter mismatch), or warn (iCloud/network volume).
+4. **Apply it.** Same command without `--dry-run`. Before each write, the existing `.DS_Store` is backed up to `~/.local/state/finderconf/backups/`; after all writes, Finder is restarted so the changes become visible immediately.
+5. **If something looks off, revert.** `finderconf restore <path> --last` rolls that folder back to its most recent backup.
 
-# List saved profiles
-finderconf list
-
-# Apply a profile recursively (dry-run first)
-finderconf apply project-root ~/dev --depth 1 --dry-run
-finderconf apply project-root ~/dev --depth 1
-
-# Inspect a live folder's view settings
-finderconf show ~/dev/my-repo --format toml
-
-# Diff a profile against the live config
-finderconf diff project-root ~/dev/my-repo
-
-# Revert a folder to its last backup
-finderconf restore ~/dev/my-repo --last
-
-# Capture and apply global Finder preferences
-finderconf global export project-root
-finderconf global apply project-root
-
-# Run an environment health check
-finderconf doctor
-```
+Prefer a guided wizard? `finderconf init` walks you through creating a profile without capturing from an existing folder.
 
 ## Commands
 
@@ -73,6 +61,8 @@ finderconf doctor
 
 Profiles live in `~/.config/finderconf/profiles/<name>.toml`. All sections are optional — applying a profile only touches the domains present in it.
 
+### Per-folder view settings
+
 ```toml
 [meta]
 name        = "project-root"
@@ -91,10 +81,10 @@ show_icon_preview = true
 arrange_by        = "name"   # none|name|dateModified|dateCreated|size|kind|label
 
 [list_view]
-icon_size         = 16
-text_size         = 13
-sort_column       = "dateModified"
-sort_ascending    = false
+icon_size      = 16
+text_size      = 13
+sort_column    = "dateModified"
+sort_ascending = false
 
 [[list_view.columns]]
 id = "name";         visible = true;  width = 300
@@ -103,16 +93,48 @@ id = "dateModified"; visible = true;  width = 180
 [[list_view.columns]]
 id = "size";         visible = true;  width = 100
 
-# [global] section also supported — see below
+[window]
+sidebar_width  = 200
+show_sidebar   = true
+show_toolbar   = true
+show_path_bar  = true
+show_status_bar = true
 ```
 
-The `[global]` section maps to `~/Library/Preferences/com.apple.finder.plist` and controls settings such as `show_hidden_files`, `default_view_style`, `new_window_target`, `keep_folders_on_top_in_windows`, and more. Full schema documentation: see the project wiki (planned).
+### Global Finder preferences
+
+The `[global]` section maps to `~/Library/Preferences/com.apple.finder.plist` and is only touched by `finderconf global apply <name>` or `finderconf apply <name> <path> --as-default`.
+
+```toml
+[global]
+show_hidden_files                        = false   # AppleShowAllFiles
+show_all_extensions                      = true    # AppleShowAllExtensions
+default_view_style                       = "list"  # list|icon|column|gallery
+new_window_target                        = "home"  # home|desktop|documents|icloud|recents|custom
+new_window_target_path                   = ""      # required when custom
+default_search_scope                     = "current" # current|this_mac|previous
+remove_trash_items_after_days            = 30      # 0 disables auto-cleanup
+show_warning_before_emptying_trash       = true
+show_warning_before_removing_from_icloud = true
+keep_folders_on_top_in_windows           = true
+keep_folders_on_top_when_sorting         = true
+```
 
 ## How it works
 
 - Per-folder view settings live in `.DS_Store`; `finderconf` reads and writes them using the maintained [`ds_store`](https://github.com/dmgbuild/ds_store) Python library (v1.3.2+) with `plistlib` for binary plist blobs.
 - Global Finder preferences live in `~/Library/Preferences/com.apple.finder.plist`; `finderconf` reads via `plistlib` and writes via `defaults write` subprocess to avoid `cfprefsd` cache-staleness issues.
 - Profiles are TOML files in `~/.config/finderconf/profiles/`, round-tripped via `tomlkit` so hand-written comments survive `finderconf set` edits.
+
+### What `apply` actually does
+
+A recursive `apply` is a five-step pipeline; every step is observable and reversible:
+
+1. **Resolve + guard.** The target path is resolved through symlinks and rejected if it is a system path (`/System`, `/Library`, `/usr`, …) or — unless `--allow-outside-home` is passed — outside `$HOME`.
+2. **Plan.** A BFS walk collects candidate directories, respects `--depth` and `--filter`, skips hidden folders, and flags iCloud/network/Time Machine paths as warnings (skipped without `--force`).
+3. **Lock.** An exclusive `fcntl.flock` on `~/.local/state/finderconf/.lock` prevents two concurrent applies from racing.
+4. **Per-directory write.** For each candidate: back up any existing `.DS_Store` (unless `--no-backup`), write the new one atomically (`.DS_Store.tmp.<pid>` → `os.replace`), and capture any per-dir error without stopping the batch.
+5. **Restart Finder.** `killall Finder` (Finder respawns automatically) so the new view settings are visible immediately. Skipped when `--dry-run` or `--no-restart`.
 
 ## Safety
 
@@ -138,6 +160,20 @@ The `[global]` section maps to `~/Library/Preferences/com.apple.finder.plist` an
 - Per-file icon positions (`Iloc` blobs) are not managed in v1.
 - Background image/color application is exposed in the schema but not written in v1 (read-only).
 
+## Troubleshooting
+
+**`No .DS_Store found at <path>`** — Finder writes `.DS_Store` lazily. Open the folder in Finder, change any view option (toggle a column, resize one), then retry `finderconf export`.
+
+**Settings don't update after apply** — Ensure Finder is running (`finderconf doctor` reports this). If you ran with `--no-restart`, kill Finder manually: `killall Finder`.
+
+**`another finderconf apply is running`** — A stale lock file from a crashed run. Remove it: `rm ~/.local/state/finderconf/.lock`.
+
+**`warn-volume` on a folder I want to configure** — The path resolves under iCloud Drive, a `/Volumes/*` mount, or a Time Machine backup. Pass `--force` if you really want to proceed (expect inconsistent behavior).
+
+**`Refusing to write to system path`** — The target resolves to (or under) a protected system directory. This guard cannot be disabled.
+
+**`Path is outside $HOME`** — The target is on a mounted volume or `/tmp`. Pass `--allow-outside-home` to override. `.DS_Store` behaviour on external volumes varies by filesystem and volume type.
+
 ## Development
 
 ```bash
@@ -149,7 +185,25 @@ uv run ruff check
 pre-commit install
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines.
+### Running the CLI from a local clone
+
+```bash
+# Fast iteration (editable install via uv sync)
+uv run finderconf --help
+uv run finderconf export ~/dev/foo bar
+
+# As a module (good for pdb)
+uv run python -m finderconf --help
+
+# Install on $PATH pointing at this tree
+uv tool install --from . finderconf
+# Re-run with --force after code changes to pick them up.
+
+# One-shot ephemeral run
+uvx --from . finderconf --help
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for commit style, TDD expectations, and PR guidelines.
 
 ## License
 
