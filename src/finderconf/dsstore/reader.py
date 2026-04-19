@@ -1,8 +1,21 @@
-"""Parse .DS_Store files into DSStoreSnapshot and Profile instances."""
+"""Parse .DS_Store files into DSStoreSnapshot and Profile instances.
+
+On macOS, Finder stores per-directory view settings (view mode, list-view
+columns, window chrome, etc.) in the PARENT directory's .DS_Store, keyed by
+the child's basename. Only when the parent isn't writable (e.g. /Users) does
+Finder fall back to the directory's own .DS_Store under the special filename
+".". Both cases are handled here:
+
+- `read_dsstore(path, filename=...)` is the low-level primitive that parses a
+  single .DS_Store file filtering records by one exact filename.
+- `read_view_for(directory)` is the high-level helper the CLI should use: it
+  looks in `parent/.DS_Store` keyed by `basename(directory)` first, then falls
+  back to `directory/.DS_Store` keyed by `"."`.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ds_store import DSStore
@@ -37,7 +50,7 @@ class ReaderError(Exception):
 
 @dataclass(frozen=True)
 class DSStoreSnapshot:
-    """Parsed contents of a .DS_Store file, keyed on directory-scope records."""
+    """Parsed view-profile records for a single directory."""
 
     view: View | None
     icon_view: IconView | None
@@ -47,9 +60,39 @@ class DSStoreSnapshot:
     window: Window | None
     raw_keys: tuple[str, ...]  # sorted tuple of record codes encountered
 
+    @property
+    def is_empty(self) -> bool:
+        """True if no managed section was populated."""
+        return all(
+            getattr(self, f) is None
+            for f in ("view", "icon_view", "list_view", "column_view", "gallery_view", "window")
+        )
 
-def read_dsstore(path: Path) -> DSStoreSnapshot:
-    """Parse a .DS_Store file at *path* and return a DSStoreSnapshot.
+
+_EMPTY_SNAPSHOT = DSStoreSnapshot(
+    view=None,
+    icon_view=None,
+    list_view=None,
+    column_view=None,
+    gallery_view=None,
+    window=None,
+    raw_keys=(),
+)
+
+# Sentinel filenames that older / alternative tooling has used to mean
+# "directory-scope record". Real Finder uses ".", but we accept a couple of
+# variants on read so files written by different tools still parse.
+_DOT_SENTINELS: frozenset[str] = frozenset((".", "", "\x00" * 10))
+
+
+def read_dsstore(path: Path, filename: str = ".") -> DSStoreSnapshot:
+    """Parse the .DS_Store at *path*, returning records scoped to *filename*.
+
+    *filename* is the exact record-filename to filter on. Pass ``"."`` to get
+    directory-scope ("self") records; pass a child name like ``"commitbee"``
+    to get records describing how that child should be viewed. The reader
+    additionally accepts the legacy empty-string / null-sentinel variants as
+    equivalent to ``"."``.
 
     Raises ReaderError if the file does not exist, cannot be opened, or
     contains data that cannot be decoded.
@@ -59,45 +102,106 @@ def read_dsstore(path: Path) -> DSStoreSnapshot:
 
     try:
         with DSStore.open(str(path), "r") as store:
-            return _parse_store(store, path)
+            return _parse_store(store, path, filename)
     except ReaderError:
         raise
     except Exception as exc:
         raise ReaderError(f"Failed to read {path}: {exc}") from exc
 
 
-def _parse_store(store: DSStore, path: Path) -> DSStoreSnapshot:
-    """Iterate store entries and build a DSStoreSnapshot."""
-    # Collect all records for "." (directory-scope entries).
-    # NOTE: The ds_store library stores the directory's own records under the
-    # sentinel filename "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" (null bytes)
-    # or sometimes under "." depending on how the file was written. We collect
-    # ALL entries keyed by code and prefer "." records; if none present, take any
-    # filename that has the relevant codes (the directory root record).
-    # In practice, Finder writes its own settings with filename = the empty
-    # string or a null sentinel.  The safest approach is: collect every record
-    # regardless of filename, deduplicate by code (last writer wins), and pick
-    # the record from filename "." if available, else any record for that code.
+def read_view_for(directory: Path) -> tuple[DSStoreSnapshot, Path | None]:
+    """Resolve the Finder view settings currently describing *directory*.
 
+    Looks first in ``directory.parent/.DS_Store`` under ``filename=directory.name``
+    (where Finder writes current view state when the parent is user-writable).
+    Falls back to ``directory/.DS_Store`` under ``filename="."`` (the only place
+    Finder can store settings when the parent isn't writable, e.g. ``~/``).
+
+    Returns ``(snapshot, source_path)`` — ``source_path`` is the .DS_Store file
+    that provided the data, or ``None`` if neither location held anything.
+    When both locations carry data the parent wins, because that's where
+    Finder is actually reading from; records from self.".' are merged in only
+    for sections the parent didn't supply.
+    """
+    parent_store = directory.parent / ".DS_Store"
+    self_store = directory / ".DS_Store"
+
+    parent_snap = _try_read(parent_store, directory.name)
+    self_snap = _try_read(self_store, ".")
+
+    if parent_snap is not None and not parent_snap.is_empty:
+        merged = _overlay(parent_snap, self_snap) if self_snap is not None else parent_snap
+        return merged, parent_store
+    if self_snap is not None and not self_snap.is_empty:
+        return self_snap, self_store
+    if parent_snap is not None:
+        return parent_snap, parent_store
+    if self_snap is not None:
+        return self_snap, self_store
+    return _EMPTY_SNAPSHOT, None
+
+
+def snapshot_to_profile(snapshot: DSStoreSnapshot, meta: Meta) -> Profile:
+    """Build a Profile from a DSStoreSnapshot and caller-supplied Meta."""
+    return Profile(
+        meta=meta,
+        view=snapshot.view,
+        icon_view=snapshot.icon_view,
+        list_view=snapshot.list_view,
+        column_view=snapshot.column_view,
+        gallery_view=snapshot.gallery_view,
+        window=snapshot.window,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _try_read(path: Path, filename: str) -> DSStoreSnapshot | None:
+    """Best-effort read: returns None on any failure (missing file, parse error)."""
+    if not path.exists():
+        return None
+    try:
+        return read_dsstore(path, filename=filename)
+    except ReaderError:
+        return None
+
+
+def _overlay(primary: DSStoreSnapshot, fallback: DSStoreSnapshot) -> DSStoreSnapshot:
+    """Fill in `None` fields on *primary* from *fallback*, union raw_keys."""
+    kwargs: dict[str, object] = {}
+    for field in ("view", "icon_view", "list_view", "column_view", "gallery_view", "window"):
+        value = getattr(primary, field)
+        if value is None:
+            value = getattr(fallback, field)
+        kwargs[field] = value
+    kwargs["raw_keys"] = tuple(sorted(set(primary.raw_keys) | set(fallback.raw_keys)))
+    return replace(primary, **kwargs)
+
+
+def _parse_store(store: DSStore, path: Path, filename: str) -> DSStoreSnapshot:
+    """Iterate store entries and build a DSStoreSnapshot for exactly *filename*."""
+    is_dot_target = filename == "." or filename in _DOT_SENTINELS
     by_code: dict[str, object] = {}
     seen_codes: set[str] = set()
 
     try:
         for entry in store:
-            code_bytes = entry.code
-            if isinstance(code_bytes, bytes):
-                code_str = code_bytes.decode("latin-1")
-            else:
-                code_str = str(code_bytes)
+            code_str = entry.code.decode("latin-1") if isinstance(entry.code, bytes) else str(
+                entry.code
+            )
             seen_codes.add(code_str)
-            # Prefer records from "." filename; also accept records where the
-            # filename is empty or the sentinel.
-            fn = entry.filename
-            if fn in (".", "", "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"):
-                by_code[code_str] = entry.value
-            elif code_str not in by_code:
-                # Fall back to any entry for this code
-                by_code[code_str] = entry.value
+            entry_fn = entry.filename
+            if is_dot_target:
+                match = entry_fn == "." or entry_fn in _DOT_SENTINELS
+            else:
+                match = entry_fn == filename
+            if not match:
+                continue
+            # Last-writer-wins for duplicate (filename, code) pairs.
+            by_code[code_str] = entry.value
     except Exception as exc:
         raise ReaderError(f"Error iterating {path}: {exc}") from exc
 
@@ -106,10 +210,9 @@ def _parse_store(store: DSStore, path: Path) -> DSStoreSnapshot:
     view = _safe_decode_vstl(by_code.get(VSTL), path)
     icon_view = _safe_decode_icvp(by_code.get(ICVP), path)
 
-    # lsvP takes precedence over lsvp (modern dict form preferred)
-    lsvp_modern_blob = by_code.get(LSVP_MODERN)
-    lsvp_legacy_blob = by_code.get(LSVP)
-    list_view = _safe_decode_list_view(lsvp_modern_blob, lsvp_legacy_blob, path)
+    # Accept either code letter casing; real Finder writes `lsvp`, some older
+    # tooling writes `lsvP`. Shape of the value is what determines semantics.
+    list_view = _safe_decode_list_view(by_code.get(LSVP_MODERN), by_code.get(LSVP), path)
 
     column_view = _safe_decode_clmv(by_code.get(CLMV), path)
     gallery_view = _safe_decode_flwv(by_code.get(FLWV), path)
@@ -130,10 +233,8 @@ def _safe_decode_vstl(value: object, path: Path) -> View | None:
     if value is None:
         return None
     try:
-        # vstl value is a raw bytes type code (not a plist blob)
         if isinstance(value, (bytes, bytearray)):
             return decode_vstl(bytes(value))
-        # The ds_store library may decode vstl as a string in some cases
         if isinstance(value, str):
             return decode_vstl(value.encode("latin-1"))
         return None
@@ -145,13 +246,10 @@ def _safe_decode_icvp(value: object, path: Path) -> IconView | None:
     if value is None:
         return None
     try:
-        # The ds_store library decodes icvp blobs via PlistCodec automatically;
-        # value arrives as a dict. We re-serialize to bytes and decode.
         if isinstance(value, dict):
             import plistlib
 
-            blob = plistlib.dumps(value, fmt=plistlib.FMT_BINARY)
-            return decode_icvp(blob)
+            return decode_icvp(plistlib.dumps(value, fmt=plistlib.FMT_BINARY))
         if isinstance(value, (bytes, bytearray)):
             return decode_icvp(bytes(value))
         return None
@@ -159,30 +257,42 @@ def _safe_decode_icvp(value: object, path: Path) -> IconView | None:
         raise ReaderError(f"Failed to decode icvp in {path}: {exc}") from exc
 
 
-def _safe_decode_list_view(modern: object, legacy: object, path: Path) -> ListView | None:
-    """Decode list view from lsvP (preferred) or fall back to lsvp."""
-    if modern is not None:
-        try:
-            if isinstance(modern, dict):
-                import plistlib
+def _safe_decode_list_view(
+    modern: object, legacy: object, path: Path
+) -> ListView | None:
+    """Decode the first non-None list-view payload found.
 
-                blob = plistlib.dumps(modern, fmt=plistlib.FMT_BINARY)
-                return decode_lsvp_modern(blob)
-            if isinstance(modern, (bytes, bytearray)):
-                return decode_lsvp_modern(bytes(modern))
-        except CodecError as exc:
-            raise ReaderError(f"Failed to decode lsvP in {path}: {exc}") from exc
-    if legacy is not None:
-        try:
-            if isinstance(legacy, list):
-                import plistlib
+    The ds_store library auto-decodes `lsvp` / `lsvP` to a Python value, so
+    ``modern`` / ``legacy`` arrive as either a dict, a list, or raw bytes.
+    The genuine legacy plist (per Mac-Finder-DSStore docs) has a TOP-LEVEL
+    list; the modern plist has a top-level dict whose `columns` may itself be
+    either a list-of-{identifier:…} or a dict-keyed-by-identifier (Sonoma+).
+    decode_lsvp_modern handles both column shapes, so we only need to dispatch
+    to decode_lsvp_legacy when the entire payload is a list.
+    """
+    import plistlib
 
-                blob = plistlib.dumps(legacy, fmt=plistlib.FMT_BINARY)
+    for candidate in (modern, legacy):
+        if candidate is None:
+            continue
+        try:
+            if isinstance(candidate, (bytes, bytearray)):
+                blob = bytes(candidate)
+                payload = plistlib.loads(blob)
+            elif isinstance(candidate, (dict, list)):
+                blob = plistlib.dumps(candidate, fmt=plistlib.FMT_BINARY)
+                payload = candidate
+            else:
+                continue
+        except Exception as exc:
+            raise ReaderError(f"Failed to parse list-view plist in {path}: {exc}") from exc
+
+        try:
+            if isinstance(payload, list):
                 return decode_lsvp_legacy(blob)
-            if isinstance(legacy, (bytes, bytearray)):
-                return decode_lsvp_legacy(bytes(legacy))
+            return decode_lsvp_modern(blob)
         except CodecError as exc:
-            raise ReaderError(f"Failed to decode lsvp in {path}: {exc}") from exc
+            raise ReaderError(f"Failed to decode list view in {path}: {exc}") from exc
     return None
 
 
@@ -193,8 +303,7 @@ def _safe_decode_clmv(value: object, path: Path) -> ColumnView | None:
         if isinstance(value, dict):
             import plistlib
 
-            blob = plistlib.dumps(value, fmt=plistlib.FMT_BINARY)
-            return decode_clmv(blob)
+            return decode_clmv(plistlib.dumps(value, fmt=plistlib.FMT_BINARY))
         if isinstance(value, (bytes, bytearray)):
             return decode_clmv(bytes(value))
         return None
@@ -209,8 +318,7 @@ def _safe_decode_flwv(value: object, path: Path) -> GalleryView | None:
         if isinstance(value, dict):
             import plistlib
 
-            blob = plistlib.dumps(value, fmt=plistlib.FMT_BINARY)
-            return decode_flwv(blob)
+            return decode_flwv(plistlib.dumps(value, fmt=plistlib.FMT_BINARY))
         if isinstance(value, (bytes, bytearray)):
             return decode_flwv(bytes(value))
         return None
@@ -225,23 +333,9 @@ def _safe_decode_bwsp(value: object, path: Path) -> Window | None:
         if isinstance(value, dict):
             import plistlib
 
-            blob = plistlib.dumps(value, fmt=plistlib.FMT_BINARY)
-            return decode_bwsp(blob)
+            return decode_bwsp(plistlib.dumps(value, fmt=plistlib.FMT_BINARY))
         if isinstance(value, (bytes, bytearray)):
             return decode_bwsp(bytes(value))
         return None
     except CodecError as exc:
         raise ReaderError(f"Failed to decode bwsp in {path}: {exc}") from exc
-
-
-def snapshot_to_profile(snapshot: DSStoreSnapshot, meta: Meta) -> Profile:
-    """Build a Profile from a DSStoreSnapshot and caller-supplied Meta."""
-    return Profile(
-        meta=meta,
-        view=snapshot.view,
-        icon_view=snapshot.icon_view,
-        list_view=snapshot.list_view,
-        column_view=snapshot.column_view,
-        gallery_view=snapshot.gallery_view,
-        window=snapshot.window,
-    )

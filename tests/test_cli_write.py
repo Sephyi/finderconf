@@ -54,7 +54,8 @@ class TestExport:
         folder.mkdir()
         result = runner.invoke(app, ["export", str(folder), "test-export"])
         assert result.exit_code == 1
-        assert "No .DS_Store" in result.stderr or "No .DS_Store" in result.output
+        combined = (result.stderr or "") + (result.output or "")
+        assert "No Finder view settings" in combined
 
     def test_export_with_dsstore(self, tmp_path: Path, profile_store: ProfileStore) -> None:
         folder = tmp_path / "with-dsstore"

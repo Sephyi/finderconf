@@ -9,7 +9,7 @@ import typer
 
 from finderconf.core.diff import diff_profiles
 from finderconf.core.profile import Meta
-from finderconf.dsstore.reader import ReaderError, read_dsstore, snapshot_to_profile
+from finderconf.dsstore.reader import read_view_for, snapshot_to_profile
 from finderconf.storage.profile_store import ProfileNotFoundError, ProfileStore
 from finderconf.ui import console
 from finderconf.ui.diff_view import render_diff
@@ -35,11 +35,12 @@ def register(app: typer.Typer) -> None:
         except ProfileNotFoundError as exc:
             console.fail(str(exc))
 
-        ds_store_path = path / ".DS_Store"
-        try:
-            snapshot = read_dsstore(ds_store_path)
-        except ReaderError:
-            console.fail(f"No .DS_Store found at {ds_store_path}. Open the folder in Finder first.")
+        snapshot, source = read_view_for(path)
+        if source is None:
+            console.fail(
+                f"No Finder view settings found for {path}. "
+                "Open the folder in Finder and change any view option to create them."
+            )
 
         now = datetime.now(UTC)
         live_meta = Meta(

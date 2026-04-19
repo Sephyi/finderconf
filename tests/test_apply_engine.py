@@ -219,6 +219,8 @@ class TestExecuteApplyDryRun:
 
 class TestExecuteApplyWrites:
     def test_writes_dsstore_files(self, tmp_path: Path) -> None:
+        # Finder stores per-child view settings in the PARENT's .DS_Store
+        # keyed by the child's name; the apply engine writes there.
         _make_tree(tmp_path, {"a": {}, "b": {}})
         profile = _simple_profile()
         backup_root = tmp_path / "backups"
@@ -230,15 +232,23 @@ class TestExecuteApplyWrites:
                 profile, plan, restart=False, backup_store=backup_store, state_dir=tmp_path
             )
 
-        assert (tmp_path / "a" / ".DS_Store").exists()
-        assert (tmp_path / "b" / ".DS_Store").exists()
+        # Both child writes target the same parent .DS_Store.
+        parent_store = tmp_path / ".DS_Store"
+        assert parent_store.exists()
         assert report.errors == ()
 
+        # Verify the parent store contains records for both children.
+        from ds_store import DSStore as _DSStore  # noqa: PLC0415  test-local
+
+        with _DSStore.open(str(parent_store), "r") as s:
+            filenames = {e.filename for e in s}
+        assert {"a", "b"}.issubset(filenames)
+
     def test_backup_created_for_existing_dsstore(self, tmp_path: Path) -> None:
-        child = tmp_path / "child"
-        child.mkdir()
-        # Place a dummy .DS_Store so backup has something to copy
-        (child / ".DS_Store").write_bytes(b"dummy")
+        # The parent's .DS_Store is what the engine mutates, so that's what
+        # gets backed up before the first write.
+        (tmp_path / "child").mkdir()
+        (tmp_path / ".DS_Store").write_bytes(b"dummy")
 
         profile = _simple_profile()
         backup_root = tmp_path / "backups"
@@ -368,7 +378,7 @@ class TestVolumeWarning:
 
 class TestPerDirectoryErrorIsolation:
     def test_one_write_failure_does_not_stop_others(self, tmp_path: Path) -> None:
-        """If write_dsstore raises for one dir, the engine continues with others."""
+        """If write_view_for raises for one dir, the engine continues with others."""
         dirs = ["a", "b", "c"]
         for d in dirs:
             (tmp_path / d).mkdir()
@@ -378,14 +388,15 @@ class TestPerDirectoryErrorIsolation:
 
         call_log: list[Path] = []
 
-        def _patched_write(path: Path, _profile: Profile) -> None:
-            call_log.append(path.parent.resolve())
-            if path.parent.resolve() == fail_dir:
+        def _patched_write(directory: Path, _profile: Profile) -> Path:
+            call_log.append(directory.resolve())
+            if directory.resolve() == fail_dir:
                 raise OSError("simulated write failure")
+            return directory.parent / ".DS_Store"
 
         with patch.object(Path, "home", return_value=tmp_path):
             plan = ApplyPlan(target=tmp_path, include_target=False, depth=1)
-            with patch("finderconf.core.apply_engine.write_dsstore", side_effect=_patched_write):
+            with patch("finderconf.core.apply_engine.write_view_for", side_effect=_patched_write):
                 report = execute_apply(profile, plan, restart=False, state_dir=tmp_path)
 
         # Error captured for "b"

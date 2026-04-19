@@ -7,12 +7,16 @@ Key library quirks handled here:
 - vstl records use typecode b"type" (not b"blob"). The PlistCodec mapping
   interface does NOT handle this correctly for vstl. We use DSStoreEntry
   directly, reusing the same technique as scripts/generate_fixtures.py.
-- icvp, lsvP, and bwsp are auto-decoded by the library's PlistCodec when
-  opened; the mapping interface accepts dicts for these (the library re-encodes
-  to binary plist internally). However, we write them as raw blob bytes via
-  DSStoreEntry to avoid any PlistCodec re-encoding surprises.
+- icvp, lsvp/lsvP, and bwsp are auto-decoded by the library's PlistCodec when
+  opened; the mapping interface accepts dicts for these. We always write the
+  raw blob bytes to bypass PlistCodec re-encoding surprises.
 - clmv and Flwv are NOT auto-decoded by PlistCodec; they must be written as
   raw bytes blobs.
+
+Real Finder (macOS Sonoma+) stores view settings in the parent directory's
+.DS_Store keyed by the child's basename, not in the child's own .DS_Store
+under filename ".". All entry-construction helpers accept a filename so we
+can target either.
 """
 
 from __future__ import annotations
@@ -37,11 +41,12 @@ from finderconf.dsstore.constants import (
     CLMV,
     FLWV,
     ICVP,
-    LSVP_MODERN,
+    LSVP,
     VSTL,
 )
 
 __all__ = [
+    "build_profile_entries",
     "create_empty_dsstore",
     "write_profile_to_dsstore",
 ]
@@ -51,16 +56,14 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
-def _vstl_entry(code_bytes: bytes) -> DSStoreEntry:
+def _vstl_entry(filename: str, code_bytes: bytes) -> DSStoreEntry:
     """Build a DSStoreEntry for the vstl record (typecode=b"type")."""
-    # vstl is a raw 4-byte type value, not a plist blob.  We construct the
-    # entry directly to bypass PlistCodec.
-    return DSStoreEntry(".", VSTL.encode("latin-1"), b"type", code_bytes)
+    return DSStoreEntry(filename, VSTL.encode("latin-1"), b"type", code_bytes)
 
 
-def _blob_entry(code: str, blob: bytes) -> DSStoreEntry:
-    """Build a DSStoreEntry for a raw blob record under filename "."."""
-    return DSStoreEntry(".", code.encode("latin-1"), b"blob", blob)
+def _blob_entry(filename: str, code: str, blob: bytes) -> DSStoreEntry:
+    """Build a DSStoreEntry for a raw blob record under *filename*."""
+    return DSStoreEntry(filename, code.encode("latin-1"), b"blob", blob)
 
 
 # ---------------------------------------------------------------------------
@@ -71,50 +74,63 @@ def _blob_entry(code: str, blob: bytes) -> DSStoreEntry:
 def create_empty_dsstore(path: Path) -> None:
     """Create a minimal valid .DS_Store at *path*.
 
-    Opens a new store in write mode and immediately flushes it.  The resulting
+    Opens a new store in write mode and immediately flushes it. The resulting
     file has a valid B-tree header but no records.
     """
     with DSStore.open(str(path), "w+"):
         pass  # context-manager __exit__ calls flush() automatically
 
 
-def write_profile_to_dsstore(path: Path, profile: Profile) -> None:
-    """Write every section present in *profile* as DS_Store records at *path*.
+def build_profile_entries(profile: Profile, filename: str = ".") -> list[DSStoreEntry]:
+    """Return a list of DSStoreEntry values representing *profile* under *filename*.
 
-    Creates a fresh empty store, inserts records for all non-None profile
-    sections (vstl, icvp, lsvP, clmv, Flwv, bwsp), flushes, and closes.
-
-    Record writing order matches scripts/generate_fixtures.py for consistency.
+    Only non-None sections are emitted. The caller is responsible for placing
+    these entries into a DS_Store (either a fresh one or merged alongside
+    existing records for other filenames).
     """
     entries: list[Any] = []  # Any: DSStoreEntry from the ds_store library
 
     # vstl — view style (typecode=type, NOT blob)
     if profile.view is not None:
-        entries.append(_vstl_entry(encode_vstl(profile.view)))
+        entries.append(_vstl_entry(filename, encode_vstl(profile.view)))
 
     # icvp — icon view properties (binary plist blob)
     if profile.icon_view is not None:
-        entries.append(_blob_entry(ICVP, encode_icvp(profile.icon_view)))
+        entries.append(_blob_entry(filename, ICVP, encode_icvp(profile.icon_view)))
 
-    # lsvP — list view properties, modern dict form (binary plist blob)
+    # lsvp — list view properties, dict-columns form (matches current Finder).
     if profile.list_view is not None:
-        entries.append(_blob_entry(LSVP_MODERN, encode_lsvp_modern(profile.list_view)))
+        entries.append(_blob_entry(filename, LSVP, encode_lsvp_modern(profile.list_view)))
 
     # clmv — column view properties (binary plist blob, NOT auto-decoded)
     if profile.column_view is not None:
-        entries.append(_blob_entry(CLMV, encode_clmv(profile.column_view)))
+        entries.append(_blob_entry(filename, CLMV, encode_clmv(profile.column_view)))
 
     # Flwv — gallery view properties (binary plist blob, NOT auto-decoded)
     if profile.gallery_view is not None:
-        entries.append(_blob_entry(FLWV, encode_flwv(profile.gallery_view)))
+        entries.append(_blob_entry(filename, FLWV, encode_flwv(profile.gallery_view)))
 
     # bwsp — browser window properties (binary plist blob)
     if profile.window is not None:
-        entries.append(_blob_entry(BWSP, encode_bwsp(profile.window)))
+        entries.append(_blob_entry(filename, BWSP, encode_bwsp(profile.window)))
 
+    return entries
+
+
+def write_profile_to_dsstore(
+    path: Path, profile: Profile, filename: str = "."
+) -> None:
+    """Write *profile* into a FRESH .DS_Store at *path* under *filename*.
+
+    The destination is overwritten wholesale; any existing .DS_Store at *path*
+    is lost. For merge semantics that preserve records for other filenames,
+    see `finderconf.dsstore.writer.write_view_for`.
+
+    Record writing order matches scripts/generate_fixtures.py for consistency.
+    """
+    entries = build_profile_entries(profile, filename)
     if entries:
         with DSStore.open(str(path), "w+", initial_entries=entries):
             pass
     else:
-        # No sections; write an empty but valid store
         create_empty_dsstore(path)

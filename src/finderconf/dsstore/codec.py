@@ -50,6 +50,7 @@ from .constants import (
     ICVP_KEY_SHOW_ITEM_INFO,
     ICVP_KEY_TEXT_SIZE,
     ICVP_KEY_VIEW_OPTIONS_VERSION,
+    LSVP_COLUMN_KEY_ASCENDING,
     LSVP_COLUMN_KEY_INDEX,
     LSVP_COLUMN_KEY_VISIBLE,
     LSVP_COLUMN_KEY_WIDTH,
@@ -185,70 +186,120 @@ def decode_icvp(blob: bytes) -> IconView:
 # lsvP (list view properties — modern dict form)
 # ---------------------------------------------------------------------------
 
-# lsvP top-level plist keys (dict form)
+# lsvp/lsvP top-level plist keys (dict form).
+#
+# On current macOS (Sonoma+) Finder stores list-view properties under the code
+# `lsvp` (lowercase p) with `columns` as a dict keyed by column identifier.
+# Older macOS versions / some reverse-engineering references use `lsvP`
+# (capital P). The shape of the `columns` field is what actually distinguishes
+# the two encodings (dict-of-dicts vs list-of-dicts), not the code letter.
+# Real Finder values use `textSize`; older / some docs say `fontSize`.
+# `axTextSize` also appears — a duplicate of `textSize` for accessibility.
 _LSVP_KEY_ICON_SIZE = "iconSize"
-_LSVP_KEY_TEXT_SIZE = "fontSize"
+_LSVP_KEY_TEXT_SIZE = "textSize"
+_LSVP_KEY_TEXT_SIZE_ALT1 = "fontSize"  # accepted on decode only
+_LSVP_KEY_TEXT_SIZE_ALT2 = "axTextSize"  # accepted on decode only
 _LSVP_KEY_SHOW_ICON_PREVIEW = "showIconPreview"
 _LSVP_KEY_USE_RELATIVE_DATES = "useRelativeDates"
 _LSVP_KEY_CALCULATE_ALL_SIZES = "calculateAllSizes"
 _LSVP_KEY_SORT_COLUMN = "sortColumn"
 _LSVP_KEY_SORT_ASCENDING = "sortAscending"
 _LSVP_KEY_COLUMNS = "columns"
+_LSVP_KEY_VIEW_OPTIONS_VERSION = "viewOptionsVersion"
 
 
 def encode_lsvp_modern(list_view: ListView) -> bytes:
-    """Encode a ListView into a binary plist blob in the modern lsvP dict form."""
+    """Encode a ListView into a binary plist blob in the modern dict-columns form.
+
+    Produces the shape actual Finder writes on Sonoma+: `columns` is a dict
+    keyed by column identifier, values contain `index`, `visible`, `width`,
+    `ascending`. The caller chooses whether to store this blob under the code
+    `lsvp` (current Finder) or `lsvP` (some legacy tooling).
+    """
     sort_col_plist = COLUMN_ID_TO_PLIST.get(list_view.sort_column)
     if sort_col_plist is None:
         raise CodecError(f"Unknown sort column: {list_view.sort_column!r}")
 
-    columns_data: list[dict[str, Any]] = []  # Any: plist values are heterogeneous
+    columns_data: dict[str, dict[str, Any]] = {}
     for idx, col in enumerate(list_view.columns):
         col_plist = COLUMN_ID_TO_PLIST.get(col.id)
         if col_plist is None:
             raise CodecError(f"Unknown column id: {col.id!r}")
-        columns_data.append(
-            {
-                "identifier": col_plist,
-                LSVP_COLUMN_KEY_VISIBLE: col.visible,
-                LSVP_COLUMN_KEY_WIDTH: col.width,
-                LSVP_COLUMN_KEY_INDEX: idx,
-            }
-        )
+        # Match Finder's convention: ascending=True is the per-column default.
+        columns_data[col_plist] = {
+            LSVP_COLUMN_KEY_INDEX: idx,
+            LSVP_COLUMN_KEY_VISIBLE: col.visible,
+            LSVP_COLUMN_KEY_WIDTH: col.width,
+            LSVP_COLUMN_KEY_ASCENDING: (
+                list_view.sort_ascending if col.id == list_view.sort_column else True
+            ),
+        }
 
     data: dict[str, Any] = {  # Any: plist values are heterogeneous
-        _LSVP_KEY_ICON_SIZE: list_view.icon_size,
-        _LSVP_KEY_TEXT_SIZE: list_view.text_size,
+        _LSVP_KEY_ICON_SIZE: float(list_view.icon_size),
+        _LSVP_KEY_TEXT_SIZE: float(list_view.text_size),
         _LSVP_KEY_SHOW_ICON_PREVIEW: list_view.show_icon_preview,
         _LSVP_KEY_USE_RELATIVE_DATES: list_view.use_relative_dates,
         _LSVP_KEY_CALCULATE_ALL_SIZES: list_view.calculate_all_sizes,
         _LSVP_KEY_SORT_COLUMN: sort_col_plist,
         _LSVP_KEY_SORT_ASCENDING: list_view.sort_ascending,
         _LSVP_KEY_COLUMNS: columns_data,
+        _LSVP_KEY_VIEW_OPTIONS_VERSION: 1,
     }
     return _dumps(data)
 
 
+def _read_text_size(data: dict[str, Any]) -> int:
+    for key in (_LSVP_KEY_TEXT_SIZE, _LSVP_KEY_TEXT_SIZE_ALT1, _LSVP_KEY_TEXT_SIZE_ALT2):
+        if key in data:
+            return max(10, min(16, int(data[key])))
+    return 13
+
+
 def decode_lsvp_modern(blob: bytes) -> ListView:
-    """Decode a modern lsvP dict-form binary plist blob into a ListView model."""
+    """Decode a modern list-view plist blob into a ListView model.
+
+    Accepts both shapes of `columns`: a dict keyed by identifier (what Finder
+    writes today under the `lsvp` code) or a list of dicts each carrying an
+    `identifier` field (older / alternative encoders). Unknown column ids are
+    skipped rather than failing.
+    """
     data = _loads(blob)
 
     sort_raw = data.get(_LSVP_KEY_SORT_COLUMN, "name")
     sort_column = PLIST_TO_COLUMN_ID.get(sort_raw, ColumnId.NAME)
+    sort_ascending = bool(data.get(_LSVP_KEY_SORT_ASCENDING, True))
 
+    raw_cols = data.get(_LSVP_KEY_COLUMNS)
     columns: list[ListViewColumn] = []
-    raw_cols = data.get(_LSVP_KEY_COLUMNS, [])
-    # Sort by index field if present for deterministic ordering
-    raw_cols = sorted(raw_cols, key=lambda c: c.get(LSVP_COLUMN_KEY_INDEX, 0))
+    ordered: list[tuple[int, ColumnId, dict[str, Any]]] = []
 
-    for col_data in raw_cols:
-        identifier = col_data.get("identifier", "")
-        col_id = PLIST_TO_COLUMN_ID.get(identifier)
-        if col_id is None:
-            # Skip unrecognized columns rather than hard failing
+    if isinstance(raw_cols, dict):
+        # Dict-of-dicts form: keyed by column identifier.
+        for identifier, col_data in raw_cols.items():
+            col_id = PLIST_TO_COLUMN_ID.get(str(identifier))
+            if col_id is None or not isinstance(col_data, dict):
+                continue
+            idx = int(col_data.get(LSVP_COLUMN_KEY_INDEX, len(ordered)))
+            ordered.append((idx, col_id, col_data))
+    elif isinstance(raw_cols, list):
+        # List-of-dicts form: each dict carries an `identifier` field.
+        for pos, col_data in enumerate(raw_cols):
+            if not isinstance(col_data, dict):
+                continue
+            col_id = PLIST_TO_COLUMN_ID.get(str(col_data.get("identifier", "")))
+            if col_id is None:
+                continue
+            idx = int(col_data.get(LSVP_COLUMN_KEY_INDEX, pos))
+            ordered.append((idx, col_id, col_data))
+
+    # Deterministic order and duplicate-id guard.
+    seen: set[ColumnId] = set()
+    for _idx, col_id, col_data in sorted(ordered, key=lambda t: t[0]):
+        if col_id in seen:
             continue
+        seen.add(col_id)
         width_raw = col_data.get(LSVP_COLUMN_KEY_WIDTH, 120)
-        # Clamp width to model bounds [40, 1200]
         width = max(40, min(1200, int(width_raw)))
         columns.append(
             ListViewColumn(
@@ -258,13 +309,8 @@ def decode_lsvp_modern(blob: bytes) -> ListView:
             )
         )
 
-    icon_size_raw = int(data.get(_LSVP_KEY_ICON_SIZE, 16))
-    # Clamp icon_size to model bounds [16, 32]
-    icon_size = max(16, min(32, icon_size_raw))
-
-    text_size_raw = int(data.get(_LSVP_KEY_TEXT_SIZE, 13))
-    # Clamp text_size to model bounds [10, 16]
-    text_size = max(10, min(16, text_size_raw))
+    icon_size = max(16, min(32, int(data.get(_LSVP_KEY_ICON_SIZE, 16))))
+    text_size = _read_text_size(data)
 
     return ListView(
         icon_size=icon_size,
@@ -273,7 +319,7 @@ def decode_lsvp_modern(blob: bytes) -> ListView:
         use_relative_dates=bool(data.get(_LSVP_KEY_USE_RELATIVE_DATES, True)),
         calculate_all_sizes=bool(data.get(_LSVP_KEY_CALCULATE_ALL_SIZES, False)),
         sort_column=sort_column,
-        sort_ascending=bool(data.get(_LSVP_KEY_SORT_ASCENDING, True)),
+        sort_ascending=sort_ascending,
         columns=columns,
     )
 

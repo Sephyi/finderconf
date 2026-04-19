@@ -27,7 +27,7 @@ from pathlib import Path
 
 from finderconf.core.paths import assert_safe_target, resolve_target
 from finderconf.core.profile import Profile
-from finderconf.dsstore.writer import write_dsstore
+from finderconf.dsstore.writer import write_view_for
 from finderconf.finder.restart import restart_finder
 from finderconf.storage.backup_store import BackupStore
 
@@ -290,25 +290,35 @@ def _run_apply(
     collected_backups: list[Path] = []
     collected_errors: list[tuple[Path, str]] = []
 
+    # Track which parent .DS_Stores we've already backed up this run, so a
+    # parent containing many sibling targets is only snapshotted once.
+    backed_up_parents: set[Path] = set()
+
     for action in actions:
         if action.action != "write":
             continue
 
         candidate = action.path
 
-        # Backup existing .DS_Store if present
-        if not plan.no_backup and backup_store is not None:
+        # Finder reads view settings from the parent's .DS_Store — that's the
+        # file `write_view_for` mutates, so that's what we back up.
+        backup_dir = candidate.parent
+        if (
+            not plan.no_backup
+            and backup_store is not None
+            and backup_dir not in backed_up_parents
+        ):
             try:
-                backup_path = backup_store.backup(candidate)
+                backup_path = backup_store.backup(backup_dir)
                 if backup_path is not None:
                     collected_backups.append(backup_path)
             except Exception as exc:
                 collected_errors.append((candidate, f"backup failed: {exc}"))
                 continue
+            backed_up_parents.add(backup_dir)
 
-        # Write new .DS_Store
         try:
-            write_dsstore(candidate / ".DS_Store", profile)
+            write_view_for(candidate, profile)
         except Exception as exc:
             collected_errors.append((candidate, f"write failed: {exc}"))
             continue

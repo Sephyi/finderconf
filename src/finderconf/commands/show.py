@@ -9,7 +9,7 @@ from pathlib import Path
 import typer
 
 from finderconf.core.profile import Meta, Profile
-from finderconf.dsstore.reader import ReaderError, read_dsstore, snapshot_to_profile
+from finderconf.dsstore.reader import read_view_for, snapshot_to_profile
 from finderconf.finder.globals import read_global_section
 from finderconf.storage.toml_io import dump_profile
 from finderconf.ui import console
@@ -40,13 +40,12 @@ def register(app: typer.Typer) -> None:
         ),
     ) -> None:
         """Show the current Finder view settings for a folder."""
-        ds_store_path = path / ".DS_Store"
-        try:
-            snapshot = read_dsstore(ds_store_path)
-        except ReaderError:
+        snapshot, source = read_view_for(path)
+        if source is None or snapshot.is_empty:
             console.fail(
-                f"No .DS_Store found at {ds_store_path}. "
-                "Open the folder in Finder and adjust a view setting first."
+                f"No Finder view settings found for {path}. "
+                "Finder stores these in the parent's .DS_Store keyed by folder name — "
+                "open the folder in Finder and change any view option to create them."
             )
 
         now = datetime.now(UTC)
