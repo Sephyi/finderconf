@@ -1,11 +1,13 @@
 # finderconf
 
-> Capture, version, and apply macOS Finder view settings as TOML profiles.
+Capture, version, and apply macOS Finder view settings as TOML profiles.
 
+<!--
 [![PyPI](https://img.shields.io/pypi/v/finderconf.svg)](https://pypi.org/project/finderconf/)
 [![Python](https://img.shields.io/pypi/pyversions/finderconf.svg)](https://pypi.org/project/finderconf/)
 [![License](https://img.shields.io/pypi/l/finderconf.svg)](LICENSE)
 [![CI](https://github.com/Sephyi/finderconf/actions/workflows/ci.yml/badge.svg)](https://github.com/Sephyi/finderconf/actions/workflows/ci.yml)
+-->
 
 ## Why
 
@@ -24,7 +26,7 @@ uvx finderconf
 ## Your first five minutes
 
 1. **Set up a reference folder.** Open any folder in Finder and adjust the view exactly how you want your future folders to look: list/icon/column/gallery, column widths, sort order, arrange-by, icon size.
-2. **Capture it as a profile.** `.DS_Store` has to exist first (Finder writes it the moment you change a view setting), then:
+2. **Capture it as a profile.** Finder has to have recorded view state for the folder first — any in-Finder view change does that. The settings don't live inside the folder itself; Finder writes them into the **parent** folder's `.DS_Store` keyed by the child's name, so as long as the reference folder's parent is user-writable, adjusting any view option is enough. Then:
    ```bash
    finderconf export ~/dev/my-repo project-root
    ```
@@ -34,7 +36,7 @@ uvx finderconf
    finderconf apply project-root ~/dev --depth 1 --dry-run
    ```
    The table shows every directory that would receive the profile and whether each would write, skip (filter mismatch), or warn (iCloud/network volume).
-4. **Apply it.** Same command without `--dry-run`. Before each write, the existing `.DS_Store` is backed up to `~/.local/state/finderconf/backups/`; after all writes, Finder is restarted so the changes become visible immediately.
+4. **Apply it.** Same command without `--dry-run`. The writes all land in the target's own `.DS_Store` (because that's the parent of every candidate), that file is backed up once to `~/.local/state/finderconf/backups/` before the first write, and Finder is restarted after the batch so the changes become visible immediately.
 5. **If something looks off, revert.** `finderconf restore <path> --last` rolls that folder back to its most recent backup.
 
 Prefer a guided wizard? `finderconf init` walks you through creating a profile without capturing from an existing folder.
@@ -122,7 +124,7 @@ keep_folders_on_top_when_sorting         = true
 
 ## How it works
 
-- Per-folder view settings live in `.DS_Store`; `finderconf` reads and writes them using the maintained [`ds_store`](https://github.com/dmgbuild/ds_store) Python library (v1.3.2+) with `plistlib` for binary plist blobs.
+- Per-folder view settings live in the **parent directory's** `.DS_Store`, keyed by the child's basename — that's where Finder itself reads and writes them on macOS Sonoma+. `finderconf` uses the maintained [`ds_store`](https://github.com/dmgbuild/ds_store) Python library (v1.3.2+) with `plistlib` for binary plist blobs. For edge cases where the parent isn't user-writable (e.g. `~/` when `/Users/` is not writable), settings are read and written in the folder's own `.DS_Store` under filename `"."` as a fallback.
 - Global Finder preferences live in `~/Library/Preferences/com.apple.finder.plist`; `finderconf` reads via `plistlib` and writes via `defaults write` subprocess to avoid `cfprefsd` cache-staleness issues.
 - Profiles are TOML files in `~/.config/finderconf/profiles/`, round-tripped via `tomlkit` so hand-written comments survive `finderconf set` edits.
 
@@ -133,15 +135,16 @@ A recursive `apply` is a five-step pipeline; every step is observable and revers
 1. **Resolve + guard.** The target path is resolved through symlinks and rejected if it is a system path (`/System`, `/Library`, `/usr`, …) or — unless `--allow-outside-home` is passed — outside `$HOME`.
 2. **Plan.** A BFS walk collects candidate directories, respects `--depth` and `--filter`, skips hidden folders, and flags iCloud/network/Time Machine paths as warnings (skipped without `--force`).
 3. **Lock.** An exclusive `fcntl.flock` on `~/.local/state/finderconf/.lock` prevents two concurrent applies from racing.
-4. **Per-directory write.** For each candidate: back up any existing `.DS_Store` (unless `--no-backup`), write the new one atomically (`.DS_Store.tmp.<pid>` → `os.replace`), and capture any per-dir error without stopping the batch.
+4. **Merge writes into each parent's `.DS_Store`.** Every candidate's records land in its *parent's* `.DS_Store`, keyed by the candidate's basename. Before the first write touches a given parent file, that file (if present) is backed up once to `~/.local/state/finderconf/backups/`. The write itself reads the existing store, drops only the managed-section codes (`vstl`, `icvp`, `lsvp`, `clmv`, `Flwv`, `bwsp`) for the target basename, inserts the new records, and atomically renames (`.DS_Store.tmp.<pid>` → `os.replace`). Records for other siblings, and non-managed codes like `Iloc`, `moDD`, and `vSrn`, are preserved verbatim. A per-candidate failure is captured without stopping the batch.
 5. **Restart Finder.** `killall Finder` (Finder respawns automatically) so the new view settings are visible immediately. Skipped when `--dry-run` or `--no-restart`.
 
 ## Safety
 
 - **System paths refused**: targets resolving to `/`, `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/private`, or `/Applications` are rejected after symlink expansion.
 - **Path traversal guard**: target must resolve inside `$HOME` unless `--allow-outside-home` is passed.
-- **Atomic writes**: `.DS_Store` is written to `.DS_Store.tmp.<pid>` then renamed with `os.replace()`; profile TOML uses the same pattern.
-- **Backup on write** (default): before any destructive write, the existing `.DS_Store` is copied to `~/.local/state/finderconf/backups/`. Use `finderconf restore` to revert. Skip with `--no-backup`.
+- **Atomic writes**: `.DS_Store` is written to `.DS_Store.tmp.<pid>` in the same directory as the target and then renamed with `os.replace()`; profile TOML uses the same pattern.
+- **Record-level merge**: writing a profile for a directory replaces only the managed-section records for that directory's basename in the parent's `.DS_Store`. Records for sibling folders and non-managed codes (`Iloc`, `moDD`, `vSrn`, …) are preserved.
+- **Backup on write** (default): before the first destructive change to a given parent `.DS_Store`, that file is copied to `~/.local/state/finderconf/backups/`. Each parent is snapshotted once per apply run, regardless of how many siblings are being written. Use `finderconf restore` to revert. Skip with `--no-backup`.
 - **Volume awareness**: iCloud Drive paths, non-local network mounts, and Time Machine volumes trigger a warning and require `--force` to proceed.
 - **Dry-run honesty**: `--dry-run` writes nothing, backs up nothing, does not restart Finder, and prints a Rich table of planned changes.
 - **Concurrency**: a file lock at `~/.local/state/finderconf/.lock` prevents two recursive applies from racing.
@@ -162,7 +165,7 @@ A recursive `apply` is a five-step pipeline; every step is observable and revers
 
 ## Troubleshooting
 
-**`No .DS_Store found at <path>`** — Finder writes `.DS_Store` lazily. Open the folder in Finder, change any view option (toggle a column, resize one), then retry `finderconf export`.
+**`No Finder view settings found for <path>`** — Finder records view state in the **parent** folder's `.DS_Store` keyed by the child's basename, and writes it lazily. A folder with no `.DS_Store` nearby — or a `.DS_Store` that doesn't yet have a record for this specific child — triggers this error. Open the folder in Finder, change any view option (toggle a column, resize one), then retry `finderconf export`. For directories whose parent isn't user-writable (e.g. `~/`), Finder falls back to the folder's own `.DS_Store` under filename `"."`; `finderconf` checks both locations.
 
 **Settings don't update after apply** — Ensure Finder is running (`finderconf doctor` reports this). If you ran with `--no-restart`, kill Finder manually: `killall Finder`.
 
